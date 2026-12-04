@@ -18,11 +18,11 @@ AVAILABLE_MODELS = {
         'timeout': 300
     },
     '2': {
-        'name': 'mistral:7b',
-        'description': 'Fast general-purpose model',
-        'speed': 'Fast',
-        'quality': 'Very Good',
-        'timeout': 150
+        'name': 'deepseek-coder:6.7b',
+        'description': 'Code-specific model, alternative to qwen',
+        'speed': 'Medium',
+        'quality': 'Excellent',
+        'timeout': 300
     },
     '3': {
         'name': 'neural-chat:7b',
@@ -109,7 +109,7 @@ def check_ollama_api_ready():
 def start_ollama_via_node():
     """Start Ollama using the Node.js script"""
     print("🔄 Starting Ollama container via ollama-start.js...")
-    
+
     # Check if the Node script exists in various locations
     script_paths = [
         os.path.join(os.path.dirname(__file__), 'ollama-start.js'),
@@ -119,18 +119,18 @@ def start_ollama_via_node():
         # Use PROJECT_DIR env var if set (for CI/CD environments)
         os.path.join(os.environ.get('PROJECT_DIR', '.'), 'ollama-start.js')
     ]
-    
+
     script_path = None
     for path in script_paths:
         if os.path.exists(path):
             script_path = path
             break
-    
+
     if not script_path:
         print("❌ ollama-start.js not found!")
         print("   Please ensure ollama-start.js is in the current directory")
         return False
-    
+
     try:
         # Start the Node script in the background with output redirected
         process = subprocess.Popen(
@@ -139,7 +139,7 @@ def start_ollama_via_node():
             stderr=subprocess.DEVNULL,
             text=True
         )
-        
+
         # Wait up to 60 seconds for Ollama to be ready
         print("⏳ Waiting for Ollama container to start...")
         for i in range(60):
@@ -149,11 +149,11 @@ def start_ollama_via_node():
                 return True
             if i % 10 == 0 and i > 0:
                 print(f"   Still waiting... ({i}s)")
-        
+
         print("❌ Ollama container failed to start within 60 seconds")
         print("   Check: docker logs ollama")
         return False
-        
+
     except subprocess.TimeoutExpired as e:
         print(f"❌ Ollama startup timed out: {e}")
         return False
@@ -163,7 +163,7 @@ def start_ollama_via_node():
 
 def ensure_ollama_running():
     """Ensure Ollama is running (using Docker container)"""
-    
+
     # First check if the Docker container is already running
     if check_ollama_container_running():
         # Check if API is ready
@@ -179,7 +179,7 @@ def ensure_ollama_running():
                     print("✅ Ollama API is now ready!")
                     return True
             print("⚠️  API still not responding, attempting restart...")
-    
+
     # If container isn't running or API isn't ready, start it
     return start_ollama_via_node()
 
@@ -187,7 +187,7 @@ def pull_model(model_name):
     """Pull a model from Ollama Hub using the Docker container"""
     print(f"\n📥 Pulling model: {model_name}...")
     print(f"   This may take a few minutes (model is ~4-5GB)...\n")
-    
+
     try:
         subprocess.run(['docker', 'exec', 'ollama', 'ollama', 'pull', model_name], check=True)
         print(f"\n✅ Model {model_name} installed successfully!\n")
@@ -233,16 +233,16 @@ def select_model_interactive():
     print("\n" + "=" * 70)
     print("🤖 SELECT CODE REVIEW MODEL")
     print("=" * 70)
-    
+
     # Make sure Ollama is running before checking models
     if not ensure_ollama_running():
         print("❌ Cannot proceed without Ollama running")
         sys.exit(1)
-    
+
     # Get installed models
     print("\n📦 Checking installed models...\n")
     installed_names = get_installed_models()
-    
+
     # Show ALL 5 models with status
     print("Available models:\n")
     for key in sorted(AVAILABLE_MODELS.keys()):
@@ -252,7 +252,7 @@ def select_model_interactive():
         print(f"     {model['description']}")
         print(f"     Speed: {model['speed']} | Quality: {model['quality']}")
         print()
-    
+
     # Get config default
     config = load_config()
     default_model = config.get('ollama', {}).get('model', 'qwen2.5-coder:7b')
@@ -261,35 +261,35 @@ def select_model_interactive():
         if model['name'] == default_model:
             default_key = key
             break
-    
+
     if default_key:
         print(f"📌 Default from config: {default_key} ({default_model})\n")
-    
+
     # Prompt for selection - accept numbers 1-5
     while True:
         prompt = f"Enter model number (1-5) [{default_key if default_key else '1'}]: "
         choice = input(prompt).strip()
-        
+
         # Use default if empty input
         if not choice:
             choice = default_key if default_key else '1'
-        
+
         # Validate it's a valid number
         if choice not in AVAILABLE_MODELS:
             print(f"❌ Invalid! Enter a number between 1-5\n")
             continue
-        
+
         selected = AVAILABLE_MODELS[choice]
         model_name = selected['name']
-        
+
         # Refresh installed list
         installed_names = get_installed_models()
-        
+
         # Check if model is installed
         if model_name not in installed_names:
             print(f"\n⚠️  Model {model_name} is not installed")
             response = input(f"Do you want to download it now? (y/n) [y]: ").strip().lower()
-            
+
             if response != 'n':
                 if not pull_model(model_name):
                     print("Continuing without this model...\n")
@@ -299,7 +299,7 @@ def select_model_interactive():
             else:
                 print("Skipping this model. Choose another...\n")
                 continue
-        
+
         print(f"✅ Selected: {model_name}")
         print(f"   {selected['description']}")
         print(f"   Timeout: {selected['timeout']}s\n")
@@ -313,7 +313,7 @@ def setup_ssh_for_service(service, config):
         ssh_key = config.get('ssh_key') or os.path.expanduser("~/.ssh/id_ed25519_gl")
     else:
         return False
-    
+
     if os.path.exists(ssh_key):
         os.environ['GIT_SSH_COMMAND'] = f"ssh -i {ssh_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no"
         print(f"🔑 Using {service} SSH key: {ssh_key}")
@@ -330,25 +330,25 @@ def chunk_diff(diff, max_chunk_size=15000):
     """Split large diffs into smaller chunks for Ollama processing."""
     if len(diff) <= max_chunk_size:
         return [diff]
-    
+
     chunks = []
     current_chunk = ""
-    
+
     file_diffs = re.split(r'(diff --git [^\n]+\n)', diff)
-    
+
     for i, part in enumerate(file_diffs):
         if not part.strip():
             continue
-        
+
         if len(current_chunk) + len(part) > max_chunk_size and current_chunk:
             chunks.append(current_chunk)
             current_chunk = part
         else:
             current_chunk += part
-    
+
     if current_chunk.strip():
         chunks.append(current_chunk)
-    
+
     return chunks if chunks else [diff]
 
 # ============================================
@@ -358,7 +358,7 @@ def chunk_diff(diff, max_chunk_size=15000):
 def build_review_prompt(diff, repo, pr_number, title, platform='github', chunk_idx=None, total_chunks=None):
     """Build review prompt with cleaner, more readable format"""
     part_info = f"(Part {chunk_idx} of {total_chunks}) " if chunk_idx else ""
-    
+
     return f"""You are an expert code reviewer. Please review this code diff and provide constructive feedback.
 
 Repository: {repo}
@@ -389,6 +389,13 @@ Please provide your review in the following format:
 
 ## Performance Impact
 [Any performance implications]
+
+## Verdict
+[Exactly one word: APPROVE, COMMENT or REQUEST_CHANGES.
+Use REQUEST_CHANGES only for problems that must be fixed before merge —
+correctness, security, data loss, or a broken build.
+Use COMMENT for style, naming, documentation or optional improvements.
+Use APPROVE when you found nothing that needs changing.]
 """
 
 def send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform, chunk_idx, total_chunks):
@@ -398,11 +405,11 @@ def send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform
         chunk_idx + 1 if total_chunks > 1 else None,
         total_chunks if total_chunks > 1 else None
     )
-    
+
     print(f"   🤖 Sending to Ollama ({model})...")
-    
+
     try:
-        response = requests.post('http://127.0.0.1:11434/api/generate', 
+        response = requests.post('http://127.0.0.1:11434/api/generate',
                                  json={
                                      'model': model,
                                      'prompt': prompt,
@@ -410,7 +417,7 @@ def send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform
                                      'temperature': 0.3
                                  },
                                  timeout=timeout)
-        
+
         if response.status_code == 200:
             result = response.json()
             review = result.get('response', '')
@@ -440,12 +447,12 @@ def combine_chunk_reviews(all_reviews, total_chunks):
     """Combine multiple chunk reviews into single review - extracted helper"""
     if not all_reviews:
         return None
-    
+
     if len(all_reviews) > 1:
         combined_review = f"## Code Review Summary (Analyzed {total_chunks} parts)\n\n" + "\n\n---\n\n".join(all_reviews)
     else:
         combined_review = all_reviews[0]
-    
+
     return combined_review
 
 def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='github', fallback_model=None):
@@ -453,25 +460,25 @@ def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='g
     if not diff:
         print("   ⚠️  No diff to review")
         return None
-    
+
     if not ensure_ollama_running():
         print("   ❌ Ollama not available, skipping review")
         return None
-    
+
     chunks = chunk_diff(diff, max_chunk_size=15000)
-    
+
     if len(chunks) > 1:
         print(f"   📦 Large diff split into {len(chunks)} chunks")
-    
+
     all_reviews = []
-    
+
     for chunk_idx, chunk in enumerate(chunks):
         if len(chunks) > 1:
             print(f"   📝 Processing chunk {chunk_idx + 1}/{len(chunks)}...")
-        
+
         # DELEGATE TO HELPER
         review = send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform, chunk_idx, len(chunks))
-        
+
         if review is None:
             if not fallback_model:
                 print(f"      💡 Retrying with faster model (neural-chat:7b)...")
@@ -479,9 +486,9 @@ def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='g
             else:
                 print(f"      Tip: Try a faster model or increase timeout")
                 return None
-        
+
         all_reviews.append(review)
-    
+
     # DELEGATE TO HELPER
     return combine_chunk_reviews(all_reviews, len(chunks))
 
@@ -492,7 +499,7 @@ def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='g
 def get_github_repos_for_user(username):
     """Get all repos for a GitHub user"""
     repos = []
-    
+
     try:
         result = subprocess.run(
             ['gh', 'repo', 'list', username, '--limit', '100', '--json', 'name,owner,url,isPrivate'],
@@ -507,18 +514,18 @@ def get_github_repos_for_user(username):
             return repos
     except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
         print(f"Error listing GitHub repos: {e}")
-    
+
         print(f"⚠️  Error listing GitHub repos: {e}")
-    
+
     return repos
 
 def get_github_prs_where_reviewer(repo, reviewer_username):
     """Get open GitHub PRs where the bot is a reviewer"""
     prs = []
-    
+
     try:
         result = subprocess.run(
-            ['gh', 'pr', 'list', '--repo', repo, '--state', 'open', 
+            ['gh', 'pr', 'list', '--repo', repo, '--state', 'open',
              '--json', 'number,title,headRefName,author,reviewRequests,reviews,url,additions,deletions,body,createdAt'],
             capture_output=True,
             text=True,
@@ -534,9 +541,9 @@ def get_github_prs_where_reviewer(repo, reviewer_username):
                         break
     except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
         print(f"Error: {str(e)[:100]}")
-    
+
         print(f"   ⚠️  Error: {str(e)[:100]}")
-    
+
     return prs
 
 def get_github_pr_diff(repo, pr_number):
@@ -552,48 +559,96 @@ def get_github_pr_diff(repo, pr_number):
             return result.stdout
     except subprocess.CalledProcessError as e:
         print(f"Error: {str(e)[:100]}")
-    
+
         print(f"   ⚠️  Error: {str(e)[:100]}")
-    
+
     return None
 
+# Phrases a model uses when a section found nothing worth reporting.
+NO_ISSUES_PHRASES = (
+    'none',
+    'n/a',
+    'no issues',
+    'no issues found',
+    'no issues detected',
+    'no significant issues',
+    'no major issues',
+    'no concerns',
+    'nothing to report',
+)
+
+VERDICTS = ('APPROVE', 'COMMENT', 'REQUEST_CHANGES')
+
+
+def section_bodies(review_text, heading):
+    """Return the body of every '## <heading>' section in the review.
+
+    A chunked review concatenates one set of sections per chunk, so the same
+    heading appears several times. The previous implementation inspected only
+    the first occurrence and ignored the rest.
+    """
+    heading_re = re.compile(
+        r'^#{1,4}[ \t]*' + re.escape(heading) + r'[ \t]*:?[ \t]*$',
+        re.IGNORECASE | re.MULTILINE,
+    )
+    any_heading_re = re.compile(r'^#{1,4}[ \t]+\S', re.MULTILINE)
+
+    bodies = []
+    for match in heading_re.finditer(review_text):
+        nxt = any_heading_re.search(review_text, match.end())
+        bodies.append(review_text[match.end():nxt.start() if nxt else len(review_text)].strip())
+    return bodies
+
+
+def reports_no_issues(body):
+    """True when a section body amounts to "nothing found".
+
+    Only a short, self-contained disclaimer counts. "No major issues, but
+    seven things could be improved" opens with a disclaimer and is not clean.
+    """
+    cleaned = re.sub(r'^[\s*\-\d.)]+', '', body.strip().lower()).rstrip('. ').strip()
+    if not cleaned:
+        return True
+    return len(cleaned) <= 60 and any(cleaned.startswith(p) for p in NO_ISSUES_PHRASES)
+
+
 def determine_verdict(review_text):
-    """Parse review text to determine if issues were found."""
-    if not review_text:
+    """Decide the GitHub review event for a generated review.
+
+    Prefers the model's own '## Verdict' section. Falls back to inspecting the
+    'Issues Found' sections, and defaults to COMMENT rather than
+    REQUEST_CHANGES: an unparseable review should not block a pull request.
+    """
+    if not review_text or not review_text.strip():
         return "COMMENT"
-    
-    review_lower = review_text.lower()
-    
-    # Check for explicit "no issues" patterns
-    no_issues_patterns = [
-        "## Issues Found\nNone",
-        "issues found: none",
-        "no issues found",
-        "no issues detected",
-        "no concerns",
-        "looks good",
-        "approved",
-    ]
-    
-    for pattern in no_issues_patterns:
-        if pattern in review_lower:
-            return "APPROVE"
-    
-    # Check for "Issues Found" section
-    if "## Issues Found" in review_text:
-        start = review_text.find("## Issues Found")
-        end = review_text.find("##", start + 1)
-        if end == -1:
-            end = len(review_text)
-        
-        issues_section = review_text[start:end].strip()
-        
-        if len(issues_section) > len("## Issues Found"):
-            lines = issues_section.split('\n')[1:]
-            content = '\n'.join(lines).strip()
-            if content and content != "None":
-                return "REQUEST_CHANGES"
-    
+
+    # 1. The model's explicit verdict, aggregated across chunks. The most
+    #    severe verdict any chunk reports wins.
+    stated = []
+    for body in section_bodies(review_text, 'verdict'):
+        upper = body.upper()
+        for verdict in VERDICTS:
+            # REQUEST_CHANGES before APPROVE: "REQUEST_CHANGES" contains
+            # neither, but a sentence may mention more than one.
+            if re.search(r'\b' + verdict + r'\b', upper):
+                stated.append(verdict)
+                break
+
+    if stated:
+        for verdict in ('REQUEST_CHANGES', 'COMMENT', 'APPROVE'):
+            if verdict in stated:
+                return verdict
+
+    # 2. No usable verdict section — fall back to the Issues Found sections.
+    bodies = section_bodies(review_text, 'issues found')
+    if not bodies:
+        return "COMMENT"
+
+    if all(reports_no_issues(body) for body in bodies):
+        return "APPROVE"
+
+    # Issues were raised, but nothing here establishes that they block a
+    # merge. Comment rather than blocking on unclassified findings.
     return "COMMENT"
 
 
@@ -601,24 +656,24 @@ def submit_github_review_verdict(repo, pr_number, verdict, review_summary="", co
     """Submit formal GitHub review verdict via GitHub API as sergiorev."""
     if verdict not in ["APPROVE", "REQUEST_CHANGES", "COMMENT"]:
         return False
-    
+
     if not config:
         return False
-    
+
     github_token = config.get('github', {}).get('reviewer_token')
     if not github_token:
         return False
-    
+
     # Map verdict to GitHub API event
     event_map = {"APPROVE": "APPROVE", "REQUEST_CHANGES": "REQUEST_CHANGES", "COMMENT": "COMMENT"}
     event = event_map.get(verdict)
-    
+
     url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/reviews"
     headers = {
         "Authorization": f"token {github_token}",
         "Accept": "application/vnd.github.v3+json"
     }
-    
+
     try:
         response = requests.post(
             url,
@@ -626,7 +681,7 @@ def submit_github_review_verdict(repo, pr_number, verdict, review_summary="", co
             headers=headers,
             timeout=10
         )
-        
+
         if response.status_code == 200:
             print(f"   Verdict submitted as sergiorev: {verdict}")
             return True
@@ -642,11 +697,11 @@ def post_github_review_with_verdict(repo, pr_number, review_text, config):
     """Post review comment AND submit formal verdict."""
     if not review_text:
         return False
-    
+
     max_comment_size = 65000
     if len(review_text) > max_comment_size:
         review_text = review_text[:max_comment_size] + f"\n\n... (truncated, {len(review_text) - max_comment_size} characters omitted)"
-    
+
     # Step 1: Post the comment
     try:
         github_token = config.get('github', {}).get('reviewer_token')
@@ -669,11 +724,11 @@ def post_github_review_with_verdict(repo, pr_number, review_text, config):
     except Exception as e:
         print(f"   Error: {e}")
         return False
-    
+
     # Step 2: Determine and submit verdict
     verdict = determine_verdict(review_text)
     submit_github_review_verdict(repo, pr_number, verdict, review_text[:200], config)
-    
+
     return True
 
 
@@ -682,26 +737,26 @@ def process_github_prs(model, timeout):
     print("\n" + "=" * 70)
     print("🐙 GITHUB PR REVIEW")
     print("=" * 70)
-    
+
     config = load_config()
     github_config = config.get('github', {})
-    
+
     if not setup_ssh_for_service('github', github_config):
         print("⚠️  Could not setup GitHub SSH")
         return []
-    
+
     username = github_config.get('owner', 'NimbusHelmAI')
     reviewer = github_config.get('reviewer', 'sergiorev')
-    
+
     print(f"👤 Bot user: {reviewer}")
     print(f"📂 Owner: {username}")
     print("")
-    
+
     repos = get_github_repos_for_user(username)
     if not repos:
         print("❌ No repos found")
         return []
-    
+
     all_prs = []
     for i, repo in enumerate(repos, 1):
         print(f"[{i}/{len(repos)}] 🔍 Checking {repo}...")
@@ -715,29 +770,29 @@ def process_github_prs(model, timeout):
             all_prs.extend([{'repo': repo, 'pr': pr, 'platform': 'github'} for pr in prs])
         else:
             print(f"   ❌ No PRs found")
-    
+
     if all_prs:
         print("\n" + "=" * 70)
         print("🤖 REVIEWING PRS WITH OLLAMA")
         print("=" * 70)
-        
+
         for item in all_prs:
             repo = item['repo']
             pr = item['pr']
             pr_number = pr['number']
             title = pr['title']
-            
+
             print(f"\n📝 Reviewing PR #{pr_number}: {title}")
             print(f"   Repository: {repo}")
-            
+
             print(f"   📄 Fetching diff...")
             diff = get_github_pr_diff(repo, pr_number)
-            
+
             if diff:
                 print(f"   ✅ Diff size: {len(diff)} characters")
-                
+
                 review = review_with_ollama(diff, repo, pr_number, title, model, timeout, 'github')
-                
+
                 if review is None:
                     print(f"   ⚠️  Skipping PR #{pr_number} - review generation failed (Ollama issue?)")
                 elif review:
@@ -747,7 +802,7 @@ def process_github_prs(model, timeout):
                         if line.strip():
                             print(f"      {line}")
                     print(f"      ... (full review in PR comment)")
-                    
+
                     success = post_github_review_with_verdict(repo, pr_number, review, config)
                     if not success:
                         print(f"   ⚠️  Review generated but failed to post to GitHub")
@@ -755,7 +810,7 @@ def process_github_prs(model, timeout):
                     print(f"   ⚠️  Review generated but is empty")
             else:
                 print(f"   ❌ Failed to fetch diff - skipping PR #{pr_number}")
-    
+
     print(f"\n📊 GitHub total: {len(all_prs)} PR(s) found")
     return all_prs
 
@@ -767,7 +822,7 @@ def get_gitlab_mrs_where_reviewer(reviewer_username, gitlab_token):
     """Get open GitLab MRs where the bot is a reviewer across ALL projects"""
     mrs = []
     headers = {'PRIVATE-TOKEN': gitlab_token}
-    
+
     try:
         # Step 1: Get all projects accessible to this token
         print(f"   📚 Fetching all accessible projects...")
@@ -777,31 +832,31 @@ def get_gitlab_mrs_where_reviewer(reviewer_username, gitlab_token):
             'per_page': 100,
             'order_by': 'name'
         }
-        
+
         projects_response = requests.get(projects_url, headers=headers, params=projects_params, timeout=10)
         if projects_response.status_code != 200:
             print(f"   ❌ Failed to fetch projects: HTTP {projects_response.status_code}")
             return mrs
-        
+
         projects = projects_response.json()
         print(f"   📊 Found {len(projects)} projects, checking for open MRs...")
-        
+
         # Step 2: For each project, fetch open MRs and filter by reviewer
         for project in projects:
             project_id = project['id']
             project_name = project['name']
-            
+
             try:
                 mrs_url = f"https://gitlab.com/api/v4/projects/{project_id}/merge_requests"
                 mrs_params = {
                     'state': 'opened',
                     'per_page': 100
                 }
-                
+
                 mrs_response = requests.get(mrs_url, headers=headers, params=mrs_params, timeout=10)
                 if mrs_response.status_code == 200:
                     project_mrs = mrs_response.json()
-                    
+
                     # Filter by reviewer
                     for mr in project_mrs:
                         reviewers = mr.get('reviewers', [])
@@ -810,26 +865,26 @@ def get_gitlab_mrs_where_reviewer(reviewer_username, gitlab_token):
                                 mrs.append(mr)
                                 print(f"      ✓ !{mr['iid']}: {mr['title'][:60]}... (project: {project_name})")
                                 break
-                                
+
             except requests.exceptions.Timeout:
                 print(f"   ⚠️  Timeout fetching MRs from project {project_name}")
             except Exception as e:
                 print(f"   ⚠️  Error fetching MRs from project {project_name}: {e}")
-                
+
     except requests.exceptions.Timeout:
         print(f"   ⚠️  GitLab API timeout - response took too long")
     except requests.exceptions.ConnectionError:
         print(f"   ⚠️  GitLab connection error - check network/VPN")
     except requests.exceptions.RequestException as e:
         print(f"   ❌ GitLab request failed: {e}")
-    
+
     return mrs
 
 def get_gitlab_mr_diff(project_id, mr_iid, gitlab_token):
     """Get the diff for a GitLab MR"""
     url = f"https://gitlab.com/api/v4/projects/{project_id}/merge_requests/{mr_iid}/diffs"
     headers = {'PRIVATE-TOKEN': gitlab_token}
-    
+
     try:
         response = requests.get(url, headers=headers)
         if response.status_code == 200:
@@ -848,7 +903,7 @@ def get_gitlab_mr_diff(project_id, mr_iid, gitlab_token):
         print(f"   ⚠️  GitLab API error: {e.response.status_code}")
     except Exception as e:
         print(f"   ⚠️  Unexpected error fetching GitLab diff: {e}")
-    
+
     return None
 
 def post_gitlab_review_comment(project_id, mr_iid, review_text, gitlab_token):
@@ -856,7 +911,7 @@ def post_gitlab_review_comment(project_id, mr_iid, review_text, gitlab_token):
     url = f"https://gitlab.com/api/v4/projects/{project_id}/merge_requests/{mr_iid}/notes"
     headers = {'PRIVATE-TOKEN': gitlab_token}
     data = {'body': review_text}
-    
+
     try:
         response = requests.post(url, headers=headers, json=data, timeout=10)
         if response.status_code == 201:
@@ -886,51 +941,51 @@ def process_gitlab_mrs(model, timeout):
     print("\n" + "=" * 70)
     print("🦊 GITLAB MR REVIEW")
     print("=" * 70)
-    
+
     config = load_config()
     gitlab_config = config.get('gitlab', {})
-    
+
     reviewer = gitlab_config.get('reviewer', 'sergioram')
     token = gitlab_config.get('reviewer_token')
-    
+
     if not token:
         print("⚠️  No GitLab reviewer_token configured")
         return []
-    
+
     print(f"👤 Bot user: {reviewer}")
     print("")
-    
+
     print(f"🔍 Searching all GitLab projects for MRs assigned to {reviewer}...")
     mrs = get_gitlab_mrs_where_reviewer(reviewer, token)
-    
+
     if mrs:
         print(f"   ✅ Found {len(mrs)} MR(s)")
         for mr in mrs:
             print(f"      • !{mr['iid']}: {mr['title']}")
     else:
         print(f"   ❌ No MRs found")
-    
+
     if mrs:
         print("\n" + "=" * 70)
         print("🤖 REVIEWING MRS WITH OLLAMA")
         print("=" * 70)
-        
+
         for mr in mrs:
             mr_iid = mr['iid']
             project_id = mr.get('project_id')
             title = mr['title']
-            
+
             print(f"\n📝 Reviewing MR !{mr_iid}: {title}")
             print(f"   Project: {project_id}")
-            
+
             print(f"   📄 Fetching diff...")
             diff = get_gitlab_mr_diff(project_id, mr_iid, token)
-            
+
             if diff:
                 print(f"   ✅ Diff size: {len(diff)} characters")
-                
+
                 review = review_with_ollama(diff, f"project_{project_id}", mr_iid, title, model, timeout, 'gitlab')
-                
+
                 if review is None:
                     print(f"   ⚠️  Skipping MR !{mr_iid} - review generation failed (Ollama issue?)")
                 elif review:
@@ -940,7 +995,7 @@ def process_gitlab_mrs(model, timeout):
                         if line.strip():
                             print(f"      {line}")
                     print(f"      ... (full review in MR comment)")
-                    
+
                     success = post_gitlab_review_comment(project_id, mr_iid, review, token)
                     if not success:
                         print(f"   ⚠️  Review generated but failed to post to GitLab")
@@ -948,7 +1003,7 @@ def process_gitlab_mrs(model, timeout):
                     print(f"   ⚠️  Review generated but is empty")
             else:
                 print(f"   ❌ Failed to fetch diff - skipping MR !{mr_iid}")
-    
+
     print(f"\n📊 GitLab total: {len(mrs)} MR(s) found")
     return mrs
 
@@ -958,7 +1013,7 @@ def process_gitlab_mrs(model, timeout):
 
 def main():
     import argparse
-    
+
     parser = argparse.ArgumentParser(description="Automated multi-platform PR reviewer powered by Ollama.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--github-only", "--gh-only", action="store_true", help="Review GitHub pull requests only")
@@ -966,26 +1021,26 @@ def main():
     parser.add_argument("--model", type=str, help="Specify Ollama model to use")
     parser.add_argument("--timeout", type=int, default=300, help="Request timeout in seconds")
     args = parser.parse_args()
-    
+
     if args.github_only and args.gitlab_only:
         parser.error("Cannot use both --github-only and --gitlab-only")
-    
+
     review_github = not args.gitlab_only
     review_gitlab = not args.github_only
-    
+
     print("=" * 70)
     print("🤖 Sergio Bot - Multi-Platform Code Review Automation")
     print("=" * 70)
-    
+
     # Select model (with auto-pull)
     model, timeout = select_model_interactive()
-    
+
     # Process GitHub PRs
     github_prs = process_github_prs(model, timeout) if review_github else []
-    
+
     # Process GitLab MRs
     gitlab_mrs = process_gitlab_mrs(model, timeout) if review_gitlab else []
-    
+
     # Summary
     print("\n" + "=" * 70)
     print("📊 SUMMARY")
