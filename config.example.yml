@@ -5,7 +5,7 @@ github:
   auth_method: "ssh"                    # SSH authentication for GitHub
   ssh_user: "sergiorev"                 # GitHub bot username for reviews
   owner: "NimbusHelmAI"                 # GitHub organization/owner
-  reviewer_username: "sergiorev"        # Filter: only review PRs assigned to this user
+  reviewer: "sergiorev"                 # Filter: only review PRs assigned to this user
 
 # GitLab Configuration
 # Reviews all MRs where 'reviewer' is assigned as a reviewer across all accessible projects
