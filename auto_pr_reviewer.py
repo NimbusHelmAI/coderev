@@ -6,6 +6,10 @@ import yaml
 import sys
 import re
 import requests
+# requests replaces an explicit Authorization header with ~/.netrc credentials for
+# the same host. Point its netrc lookup at an empty file so the reviewer's token is sent.
+import os as _netrc_os
+_netrc_os.environ['NETRC'] = _netrc_os.devnull
 import time
 
 # Available models for selection
@@ -44,6 +48,20 @@ AVAILABLE_MODELS = {
         'speed': 'Slow',
         'quality': 'Excellent',
         'timeout': 300
+    },
+    '6': {
+        'name': 'qwen2.5-coder:14b',
+        'description': 'Larger Qwen coder model, same family as the default (~9 GB)',
+        'speed': 'Slow',
+        'quality': 'High',
+        'timeout': 1800
+    },
+    '7': {
+        'name': 'deepseek-coder-v2:16b',
+        'description': 'DeepSeek Coder V2, mixture of experts (~9 GB, faster than its size)',
+        'speed': 'Medium',
+        'quality': 'High',
+        'timeout': 1800
     }
 }
 
@@ -267,7 +285,7 @@ def select_model_interactive():
 
     # Prompt for selection - accept numbers 1-5
     while True:
-        prompt = f"Enter model number (1-5) [{default_key if default_key else '1'}]: "
+        prompt = f"Enter model number (1-{len(AVAILABLE_MODELS)}) [{default_key if default_key else '1'}]: "
         choice = input(prompt).strip()
 
         # Use default if empty input
@@ -276,7 +294,7 @@ def select_model_interactive():
 
         # Validate it's a valid number
         if choice not in AVAILABLE_MODELS:
-            print(f"❌ Invalid! Enter a number between 1-5\n")
+            print(f"❌ Invalid! Enter a number between 1-{len(AVAILABLE_MODELS)}\n")
             continue
 
         selected = AVAILABLE_MODELS[choice]
@@ -326,38 +344,183 @@ def setup_ssh_for_service(service, config):
 # DIFF CHUNKING FUNCTIONS
 # ============================================
 
+FILE_START_RE = re.compile(r'^(?=diff --git )', re.MULTILINE)
+HUNK_START_RE = re.compile(r'^(?=@@ )', re.MULTILINE)
+
+
+def split_file_diffs(diff):
+    """Split a unified diff into one piece per file, each starting with its header.
+
+    The header ("diff --git a/x b/x", the index/mode lines and ---/+++) stays with
+    the file's hunks. Splitting on the header line alone, as before, left a file's
+    header at the end of one chunk and its changes at the start of the next: the
+    model then saw a file with no content ("placeholder") and content with no file.
+    """
+    pieces = [p for p in FILE_START_RE.split(diff) if p.strip()]
+    return pieces or ([diff] if diff.strip() else [])
+
+
+def file_path_of(file_diff):
+    """b/ path from a file diff's header, or None."""
+    m = re.match(r'diff --git a/\S+ b/(\S+)', file_diff)
+    return m.group(1) if m else None
+
+
+def split_large_file(file_diff, max_size):
+    """Split one file's diff between hunks, repeating the file header in each part.
+
+    A single hunk larger than max_size is split between lines as a last resort.
+    Each part says which part of the file it is, so the model knows it does not
+    see the whole file.
+    """
+    if len(file_diff) <= max_size:
+        return [file_diff]
+    hunks = HUNK_START_RE.split(file_diff)
+    header, hunks = hunks[0], [h for h in hunks[1:] if h]
+    if not hunks:
+        return [file_diff]
+    budget = max(max_size - len(header) - 200, 2000)
+
+    groups, current = [], ""
+    for hunk in hunks:
+        pieces = [hunk]
+        if len(hunk) > budget:  # a huge hunk: cut between lines
+            pieces, buf = [], ""
+            for line in hunk.splitlines(keepends=True):
+                if len(buf) + len(line) > budget and buf:
+                    pieces.append(buf)
+                    buf = ""
+                buf += line
+            if buf:
+                pieces.append(buf)
+        for piece in pieces:
+            if len(current) + len(piece) > budget and current:
+                groups.append(current)
+                current = ""
+            current += piece
+    if current:
+        groups.append(current)
+
+    total = len(groups)
+    return [header + f"# (part {i} of {total} of this file's changes)\n" + g
+            for i, g in enumerate(groups, 1)]
+
+
 def chunk_diff(diff, max_chunk_size=15000):
-    """Split large diffs into smaller chunks for Ollama processing."""
+    """Split a diff into chunks of at most about max_chunk_size characters.
+
+    Files are never cut apart from their header. Several small files share a
+    chunk; a large file gets chunks of its own, split between hunks.
+    """
     if len(diff) <= max_chunk_size:
         return [diff]
 
-    chunks = []
-    current_chunk = ""
+    chunks, current = [], ""
+    for file_diff in split_file_diffs(diff):
+        for part in split_large_file(file_diff, max_chunk_size):
+            if len(current) + len(part) > max_chunk_size and current:
+                chunks.append(current)
+                current = ""
+            current += part
+    if current.strip():
+        chunks.append(current)
+    return chunks or [diff]
 
-    file_diffs = re.split(r'(diff --git [^\n]+\n)', diff)
 
-    for i, part in enumerate(file_diffs):
-        if not part.strip():
+# Definitions worth listing in the PR index, by the shape of the added line.
+SYMBOL_PATTERNS = [
+    re.compile(r'^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)'),
+    re.compile(r'^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*[=:]'),
+    re.compile(r'^\s*(?:export\s+)?(?:abstract\s+)?(?:class|interface|type|enum)\s+([A-Za-z_$][\w$]*)'),
+    re.compile(r'^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\('),
+    re.compile(r'^\s*class\s+([A-Za-z_]\w*)'),
+    re.compile(r'^([A-Z][A-Z0-9_]{2,})\s*=\s'),                      # Python module constant
+    re.compile(r'^\s*(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\)\s*\{'),  # shell function
+    re.compile(r"^\s*app\.(?:get|post|put|delete|patch)\(\s*['\"]([^'\"]+)"),  # express route
+]
+
+
+def file_summary(file_diff):
+    """Path, status, added/removed line counts and symbols defined by added lines."""
+    path = file_path_of(file_diff) or "?"
+    status = "modified"
+    if re.search(r'^new file mode', file_diff, re.M):
+        status = "new"
+    elif re.search(r'^deleted file mode', file_diff, re.M):
+        status = "deleted"
+    elif re.search(r'^rename from', file_diff, re.M):
+        status = "renamed"
+    added = removed = 0
+    symbols = []
+    for line in file_diff.splitlines():
+        if line.startswith('+++') or line.startswith('---'):
             continue
+        if line.startswith('+'):
+            added += 1
+            body = line[1:]
+            indent = len(body) - len(body.lstrip(' \t'))
+            # Top-level definitions only (locals are noise); methods of a Python
+            # class (indent 4) and route registrations count too.
+            if indent > 0 and not (indent <= 4 and re.match(r'\s*(?:async\s+)?def\s', body)) \
+                    and not re.match(r'\s*app\.(?:get|post|put|delete|patch)\(', body):
+                continue
+            for pat in SYMBOL_PATTERNS:
+                m = pat.match(body)
+                if m and m.group(1) not in symbols:
+                    symbols.append(m.group(1))
+                    break
+        elif line.startswith('-'):
+            removed += 1
+    return {"path": path, "status": status, "added": added, "removed": removed, "symbols": symbols}
 
-        if len(current_chunk) + len(part) > max_chunk_size and current_chunk:
-            chunks.append(current_chunk)
-            current_chunk = part
-        else:
-            current_chunk += part
 
-    if current_chunk.strip():
-        chunks.append(current_chunk)
+def build_pr_index(diff, max_chars=6000, max_symbols_per_file=30):
+    """A compact list of every file in the PR and what it defines.
 
-    return chunks if chunks else [diff]
+    Every chunk gets this, so the model knows what exists in parts it does not
+    see: a constant used three files away, a component's real size, a test file.
+    """
+    lines = []
+    for file_diff in split_file_diffs(diff):
+        f = file_summary(file_diff)
+        syms = f["symbols"][:max_symbols_per_file]
+        more = len(f["symbols"]) - len(syms)
+        line = f"- {f['path']} ({f['status']}, +{f['added']} -{f['removed']})"
+        if syms:
+            line += ": " + ", ".join(syms) + (f", … {more} more" if more > 0 else "")
+        lines.append(line)
+    index = "\n".join(lines)
+    if len(index) > max_chars:
+        index = index[:max_chars].rsplit("\n", 1)[0] + "\n- … (index truncated)"
+    return index
 
 # ============================================
 # OLLAMA REVIEW FUNCTIONS
 # ============================================
 
-def build_review_prompt(diff, repo, pr_number, title, platform='github', chunk_idx=None, total_chunks=None):
-    """Build review prompt with cleaner, more readable format"""
+def build_review_prompt(diff, repo, pr_number, title, platform='github', chunk_idx=None, total_chunks=None,
+                        pr_index=None):
+    """Build the review prompt for one chunk (or the whole diff)."""
     part_info = f"(Part {chunk_idx} of {total_chunks}) " if chunk_idx else ""
+
+    context = ""
+    if pr_index:
+        scope = (f"You are reviewing part {chunk_idx} of {total_chunks} of this pull request. "
+                 "The other parts are reviewed separately; you cannot see them."
+                 if chunk_idx else "You are reviewing the whole pull request.")
+        context = f"""
+{scope}
+
+Every file in the pull request, with what its added lines define (including files you cannot see):
+{pr_index}
+
+Rules for this review:
+- Report only problems you can point to in the diff below. Quote the line for each issue.
+- Do not report something as missing, unused, undefined, not exported, not imported, untested or a
+  placeholder if the file list above shows it exists. It is probably in a part you cannot see.
+- A file whose diff starts from /dev/null is a new file. That is normal.
+- A diff shows only a few lines around each change. Do not assume code outside it is missing.
+"""
 
     return f"""You are an expert code reviewer. Please review this code diff and provide constructive feedback.
 
@@ -366,7 +529,7 @@ Platform: {platform}
 PR Number: #{pr_number}
 Title: {title}
 {part_info}
-
+{context}
 Diff:
 {diff}
 
@@ -376,7 +539,7 @@ Please provide your review in the following format:
 [Brief summary of the changes]
 
 ## Issues Found
-[List any issues, bugs, or potential problems]
+[List any issues, bugs, or potential problems, each with the quoted line]
 
 ## Suggestions
 [Suggestions for improvement]
@@ -398,23 +561,107 @@ Use COMMENT for style, naming, documentation or optional improvements.
 Use APPROVE when you found nothing that needs changing.]
 """
 
-def send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform, chunk_idx, total_chunks):
+
+def build_overall_prompt(chunk_reviews, repo, pr_number, title, pr_index):
+    """Prompt for the final pass: one checked review from the per-part reviews."""
+    findings = []
+    for i, review in enumerate(chunk_reviews, 1):
+        parts = []
+        for heading in ('issues found', 'security concerns', 'verdict'):
+            for body in section_bodies(review, heading):
+                parts.append(f"### {heading.title()}\n{body}")
+        findings.append(f"## Part {i}\n" + ("\n".join(parts) if parts else review[:3000]))
+    joined = "\n\n".join(findings)
+    if len(joined) > 30000:
+        joined = joined[:30000] + "\n… (truncated)"
+
+    return f"""You are the lead reviewer of a pull request that was reviewed in {len(chunk_reviews)} separate parts.
+Each part's reviewer saw only its part. Their findings often claim something is missing or unused when it
+is actually in another part.
+
+Repository: {repo}
+PR Number: #{pr_number}
+Title: {title}
+
+Every file in the pull request, with what its added lines define:
+{pr_index}
+
+Findings from the parts:
+{joined}
+
+Write one review:
+- Merge duplicates.
+- Drop a finding when the file list shows the thing it says is missing, unused, undefined, not exported,
+  not imported, untested or a placeholder.
+- Drop vague findings with no concrete line or problem.
+- Keep real problems, and say which part raised each one.
+
+Use this format:
+
+## Overall Issues
+[The findings that survive, most important first. "None" if nothing survives.]
+
+## Dropped Findings
+[One line per dropped finding, with the reason.]
+
+## Overall Verdict
+[Exactly one word: APPROVE, COMMENT or REQUEST_CHANGES. REQUEST_CHANGES only if a surviving finding
+must be fixed before merge: correctness, security, data loss, or a broken build.]
+"""
+
+
+# The context window the review requests ask for. Ollama otherwise uses its
+# server default (OLLAMA_CONTEXT_LENGTH, set by ollama-start.js) and silently
+# drops the start of a longer prompt.
+DEFAULT_NUM_CTX = 16384
+CHARS_PER_TOKEN = 3.2  # code and diffs tokenize densely; err towards more tokens
+
+
+def ollama_options():
+    """Generation options. Ollama reads these only under "options"; a top-level
+    "temperature", as sent before, is ignored and the model's default is used."""
+    cfg = load_config().get('ollama', {}) if os.path.exists('config.yml') else {}
+    return {
+        'temperature': float(cfg.get('temperature', 0.2)),
+        'num_ctx': int(cfg.get('num_ctx', DEFAULT_NUM_CTX)),
+    }
+
+
+def estimate_tokens(text):
+    return int(len(text) / CHARS_PER_TOKEN) + 1
+
+
+def send_prompt_to_ollama(prompt, model, timeout, label="Sending to Ollama"):
+    """Send one prompt; return the response text or None."""
+    options = ollama_options()
+    tokens = estimate_tokens(prompt)
+    if tokens > options['num_ctx'] - 1500:  # leave room for the answer
+        print(f"   ⚠️  Prompt is about {tokens} tokens; num_ctx is {options['num_ctx']}. "
+              "The start of the prompt may be dropped.")
+    print(f"   🤖 {label} ({model}, ~{tokens} tokens)...")
+    return _post_generate(prompt, model, timeout, options)
+
+
+def send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform, chunk_idx, total_chunks,
+                         pr_index=None):
     """Send a single chunk to Ollama for review - extracted helper"""
     prompt = build_review_prompt(
         chunk, repo, pr_number, title, platform,
         chunk_idx + 1 if total_chunks > 1 else None,
-        total_chunks if total_chunks > 1 else None
+        total_chunks if total_chunks > 1 else None,
+        pr_index=pr_index,
     )
+    return send_prompt_to_ollama(prompt, model, timeout)
 
-    print(f"   🤖 Sending to Ollama ({model})...")
 
+def _post_generate(prompt, model, timeout, options):
     try:
         response = requests.post('http://127.0.0.1:11434/api/generate',
                                  json={
                                      'model': model,
                                      'prompt': prompt,
                                      'stream': False,
-                                     'temperature': 0.3
+                                     'options': options,
                                  },
                                  timeout=timeout)
 
@@ -443,17 +690,22 @@ def send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform
         print(f"   ❌ Unexpected error: {type(e).__name__}: {str(e)[:80]}")
         return None
 
-def combine_chunk_reviews(all_reviews, total_chunks):
-    """Combine multiple chunk reviews into single review - extracted helper"""
+def combine_chunk_reviews(all_reviews, total_chunks, overall=None):
+    """Combine the chunk reviews into one comment, the overall review first."""
     if not all_reviews:
         return None
 
-    if len(all_reviews) > 1:
-        combined_review = f"## Code Review Summary (Analyzed {total_chunks} parts)\n\n" + "\n\n---\n\n".join(all_reviews)
-    else:
-        combined_review = all_reviews[0]
+    if len(all_reviews) == 1:
+        return all_reviews[0]
 
-    return combined_review
+    parts = [f"## Code Review Summary (Analyzed {total_chunks} parts)"]
+    if overall:
+        parts.append(overall.strip())
+        parts.append("<details><summary>Per-part reviews</summary>\n\n"
+                     + "\n\n---\n\n".join(all_reviews) + "\n\n</details>")
+    else:
+        parts.append("\n\n---\n\n".join(all_reviews))
+    return "\n\n".join(parts)
 
 def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='github', fallback_model=None):
     """Send diff to Ollama for review - orchestrator using extracted helpers (Commit 7)"""
@@ -466,9 +718,10 @@ def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='g
         return None
 
     chunks = chunk_diff(diff, max_chunk_size=15000)
+    pr_index = build_pr_index(diff)
 
     if len(chunks) > 1:
-        print(f"   📦 Large diff split into {len(chunks)} chunks")
+        print(f"   📦 Large diff split into {len(chunks)} chunks (index: {len(pr_index)} chars)")
 
     all_reviews = []
 
@@ -477,7 +730,8 @@ def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='g
             print(f"   📝 Processing chunk {chunk_idx + 1}/{len(chunks)}...")
 
         # DELEGATE TO HELPER
-        review = send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform, chunk_idx, len(chunks))
+        review = send_chunk_to_ollama(chunk, repo, pr_number, title, model, timeout, platform, chunk_idx, len(chunks),
+                                      pr_index=pr_index)
 
         if review is None:
             if not fallback_model:
@@ -489,8 +743,16 @@ def review_with_ollama(diff, repo, pr_number, title, model, timeout, platform='g
 
         all_reviews.append(review)
 
-    # DELEGATE TO HELPER
-    return combine_chunk_reviews(all_reviews, len(chunks))
+    # Final pass: one checked review and one verdict from the per-part reviews.
+    overall = None
+    if len(all_reviews) > 1:
+        overall = send_prompt_to_ollama(
+            build_overall_prompt(all_reviews, repo, pr_number, title, pr_index),
+            model, timeout, label="Merging the part reviews")
+        if overall is None:
+            print("   ⚠️  The merge pass failed; posting the part reviews only")
+
+    return combine_chunk_reviews(all_reviews, len(chunks), overall)
 
 # ============================================
 # GITHUB FUNCTIONS
@@ -622,8 +884,15 @@ def determine_verdict(review_text):
     if not review_text or not review_text.strip():
         return "COMMENT"
 
-    # 1. The model's explicit verdict, aggregated across chunks. The most
-    #    severe verdict any chunk reports wins.
+    # 0. A merged review's overall verdict decides, when there is one. It was
+    #    written after checking every part's findings against the whole PR.
+    for body in section_bodies(review_text, 'overall verdict'):
+        upper = body.upper()
+        for verdict in ('REQUEST_CHANGES', 'COMMENT', 'APPROVE'):
+            if re.search(r'\b' + verdict + r'\b', upper):
+                return verdict
+
+    # 1. The model's explicit verdict, aggregated across chunks.
     stated = []
     for body in section_bodies(review_text, 'verdict'):
         upper = body.upper()
@@ -635,9 +904,13 @@ def determine_verdict(review_text):
                 break
 
     if stated:
-        for verdict in ('REQUEST_CHANGES', 'COMMENT', 'APPROVE'):
-            if verdict in stated:
-                return verdict
+        # One part alone must not block the whole PR: without a merged review,
+        # REQUEST_CHANGES needs at least half of the parts (all of them, for one).
+        if stated.count('REQUEST_CHANGES') * 2 >= len(stated):
+            return 'REQUEST_CHANGES'
+        if 'COMMENT' in stated or 'REQUEST_CHANGES' in stated:
+            return 'COMMENT'
+        return 'APPROVE'
 
     # 2. No usable verdict section — fall back to the Issues Found sections.
     bodies = section_bodies(review_text, 'issues found')
@@ -650,6 +923,40 @@ def determine_verdict(review_text):
     # Issues were raised, but nothing here establishes that they block a
     # merge. Comment rather than blocking on unclassified findings.
     return "COMMENT"
+
+
+def github_login_for_token(token):
+    """Return the GitHub login that owns this token, or None."""
+    try:
+        r = requests.get(
+            "https://api.github.com/user",
+            headers={"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            return r.json().get("login")
+        print(f"   Token check failed: HTTP {r.status_code}")
+    except Exception as e:
+        print(f"   Token check error: {e}")
+    return None
+
+
+def check_reviewer_identity(config):
+    """Print the account that owns the token; return it only if it is the configured reviewer."""
+    github_config = config.get('github', {})
+    expected = github_config.get('reviewer', 'sergiorev')
+    token = github_config.get('reviewer_token')
+    if not token:
+        print("   No GitHub token in config")
+        return None
+    actual = github_login_for_token(token)
+    if not actual:
+        return None
+    print(f"   Token belongs to: {actual} (configured reviewer: {expected})")
+    if actual.lower() != expected.lower():
+        print(f"   REFUSING to post: token is '{actual}', expected '{expected}'")
+        return None
+    return actual
 
 
 def submit_github_review_verdict(repo, pr_number, verdict, review_summary="", config=None):
@@ -683,7 +990,7 @@ def submit_github_review_verdict(repo, pr_number, verdict, review_summary="", co
         )
 
         if response.status_code == 200:
-            print(f"   Verdict submitted as sergiorev: {verdict}")
+            print(f"   Verdict submitted: {verdict}")
             return True
         else:
             print(f"   Failed to submit verdict: {response.json()}")
@@ -696,6 +1003,10 @@ def submit_github_review_verdict(repo, pr_number, verdict, review_summary="", co
 def post_github_review_with_verdict(repo, pr_number, review_text, config):
     """Post review comment AND submit formal verdict."""
     if not review_text:
+        return False
+
+    actual_login = check_reviewer_identity(config)
+    if not actual_login:
         return False
 
     max_comment_size = 65000
@@ -717,7 +1028,7 @@ def post_github_review_with_verdict(repo, pr_number, review_text, config):
 
         response = requests.post(url, json={"body": review_text}, headers=headers, timeout=10)
         if response.status_code == 201:
-            print(f"   Review comment posted to PR #{pr_number} as sergiorev")
+            print(f"   Review comment posted to PR #{pr_number} as {actual_login}")
         else:
             print(f"   Failed: {response.json()}")
             return False
