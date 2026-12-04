@@ -11,7 +11,3 @@ __pycache__/
 *.bad.*
 
 # Config (secrets)
-config.yml
-config.yml
-config.yml
-__pycache__/
